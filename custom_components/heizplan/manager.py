@@ -80,6 +80,9 @@ _LOGGER = logging.getLogger(__name__)
 START_RETRY = timedelta(minutes=5)   # nach unbestätigtem Einschalten so lange warten
 STARTUP_GRACE = timedelta(minutes=2)   # nach dem Start: KNX-Klimas zeigen „aus“, bis ihr Status gelesen ist
 STOP_RETRY = timedelta(minutes=2)   # Ausschalten nicht bestätigt -> so lange warten, dann erneut
+# Nach dem Lüften: so lange prüfen, ob die Klima von selbst wieder anläuft (Fensterkontakt-Logik des
+# Klima-Gateways stellt den Zustand von vor dem Lüften wieder her, ein AUS während des Lüftens wird verworfen)
+VENT_RESUME_WATCH = timedelta(minutes=15)
 STOP_ROUNDS = 3                     # so viele Runden (je bis zu 3 Versuche), dann Meldung und aufgeben
 EVENT_STOP_FAILED = "heizplan_klima_aus_fehlgeschlagen"
 
@@ -210,7 +213,8 @@ class HeizplanManager:
         self.aux_state = {
             rid: {"active": bool(st.get("active")), "owned": bool(st.get("owned")), "since": st.get("since"),
                   "boost": bool(st.get("boost")), "boost_since": st.get("boost_since"),
-                  "by_boost": bool(st.get("by_boost")), "boost_fan": st.get("boost_fan")}
+                  "by_boost": bool(st.get("by_boost")), "boost_fan": st.get("boost_fan"),
+                  "vent_off": st.get("vent_off"), "vent_ended": st.get("vent_ended")}
             for rid, st in (data.get("aux_state") or {}).items() if rid in self.rooms
         }
         try:
@@ -674,6 +678,33 @@ class HeizplanManager:
             if st.get("active") and hvac != HEAT and now - self._loaded_at < STARTUP_GRACE:
                 continue  # direkt nach dem Start meldet die Klima ggf. noch „aus“ (Status nicht gelesen): abwarten
             _, want_on, must_off = self._aux_conditions(room_id, status)
+            in_vent = status.get("source") == SOURCE_VENT
+
+            # Nach dem Lüften: Zuheizen wurde durchs Lüften beendet. Das Klima-Gateway schaltet die Klima beim
+            # Schließen des Fensterkontakts von selbst wieder ein (Zustand von vorher), Heizplan weiß davon
+            # nichts (16.12.2026 Schlafzimmer: lief danach stundenlang mit 22 °C). Daher: läuft sie kurz nach
+            # dem Lüften wieder, übernehmen, wenn Zuheizen weiter Bedarf hat, sonst ausschalten.
+            if st.get("vent_off") and not in_vent:
+                ended = dt_util.parse_datetime(st["vent_ended"]) if st.get("vent_ended") else None
+                if ended is None:
+                    ended = now
+                    st["vent_ended"] = now.isoformat()
+                    changed = True
+                if not st.get("active") and not st.get("boost") and hvac == HEAT:
+                    st.update(vent_off=None, vent_ended=None)
+                    changed = True
+                    if want_on and not must_off:
+                        st.update(active=True, owned=True, since=now.isoformat(), by_boost=False, boost_fan="auto")
+                        self._aux_blocked.discard(room_id)
+                        _LOGGER.info("Heizplan: %s läuft nach dem Lüften wieder – Zuheizen geht weiter", ent)
+                    else:
+                        _LOGGER.info("Heizplan: %s lief nach dem Lüften von selbst wieder an – aus", ent)
+                        self._aux_stop_pending[room_id] = {"ent": ent, "at": now, "rounds": 0}
+                        self._aux_begin_stop(room_id, ent)
+                        continue
+                elif st.get("active") or now - ended >= VENT_RESUME_WATCH:
+                    st.update(vent_off=None, vent_ended=None)
+                    changed = True
 
             # Boost: von Hand angefordert – heizt ohne Wartezeit/Abweichung/Außengrenze bis Ist ≥ Soll
             boost_ended = False
@@ -700,7 +731,10 @@ class HeizplanManager:
                 # Klima wurde während des Zuheizens von Hand aus- oder umgestellt: Zuheizen beenden.
                 # Direkt nach einem Neustart nur zurücksetzen, sonst Pause, bis der Bedarf endet.
                 # (In den ersten 2 min nach dem Einschalten nicht, bis die Klima ihren Zustand meldet.)
-                if room_id not in self._aux_fresh:
+                if in_vent:
+                    # Lüften hat die Klima abgeschaltet (Fensterkontakt): kein Eingriff von Hand
+                    st.update(vent_off=now.isoformat(), vent_ended=None)
+                elif room_id not in self._aux_fresh:
                     self._aux_blocked.add(room_id)
                 st.update(active=False, owned=False, since=None, boost=False, boost_since=None, by_boost=False)
                 self._aux_written.pop(room_id, None)
@@ -720,6 +754,8 @@ class HeizplanManager:
                         # AUS mit Bestätigung des Geräts (klima_start), im Hintergrund
                         self._aux_stop_pending[room_id] = {"ent": ent, "at": now, "rounds": 0}
                         self._aux_begin_stop(room_id, ent)
+                    if in_vent:
+                        st.update(vent_off=now.isoformat(), vent_ended=None)   # nach dem Lüften nachsehen
                     st.update(active=False, owned=False, since=None, by_boost=False, boost_fan=None)
                     self._aux_written.pop(room_id, None)
                     changed = True
