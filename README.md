@@ -146,6 +146,10 @@ der Plan. Erneut drücken beendet das Lüften sofort. Während des Lüftens
 
 Nach dem Lüften schreibt Heizplan Sollwert und Komfort neu.
 
+Klimageräte mit Fenster-Eingang (z. B. Intesis) schalten sich nach dem Lüften **von selbst** wieder in den Zustand
+von vorher. Hat das Lüften ein Zuheizen beendet, prüft Heizplan deshalb 15 min lang nach dem Lüften: Läuft die Klima
+wieder und braucht der Raum noch Zuheizen, übernimmt Heizplan sie, sonst schaltet er sie aus (ab 0.7.1).
+
 **Lüften-Ausgänge** (`vent_outputs`, beliebige `switch`/`input_boolean`): sind während des Lüftens an, sonst aus, und
 werden alle 15 min erneut gesendet. Typisch: ein Schalter auf dem Fensterkontakt-Eingang des Thermostats (dann regelt
 der Thermostat selbst auf Frostschutz) und – bei Klimageräten mit „Fenster offen“-Funktion – ein (ggf. invertierter)
