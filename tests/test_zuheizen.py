@@ -520,3 +520,83 @@ async def test_boost_ende_aus_wird_bestaetigt_und_wiederholt(hass, clock, monkey
     assert len(env.klima_calls("off")) == 10
     await env.at(33)
     assert len(env.klima_calls("off")) == 10
+
+
+# ------------------------------------------------------------------ Lüften während des Zuheizens (0.7.1)
+async def _with_vent(hass, env):
+    assert await async_setup_component(hass, "input_boolean", {"input_boolean": {"klima_fenster_wz": {}}})
+    await env.manager.async_update_room("lounge", vent_outputs=["input_boolean.klima_fenster_wz"])
+    await hass.async_block_till_done()
+    await hass.async_block_till_done()
+
+
+async def _zuheizen_an(hass, env):
+    env.ist(20.0)
+    await env.at(0)
+    await env.at(11)
+    assert env.klima_calls("heat_on")
+    env.klima("heat", temperature=22)
+    assert env.manager.aux_state["lounge"]["active"] is True
+
+
+async def test_vent_ends_aux_and_klima_resumes_by_itself(hass, clock):
+    """16.12.2026 Schlafzimmer: Lüften beendet Zuheizen, Gateway schaltet die Klima danach selbst wieder ein."""
+    env = await _setup(hass, clock)
+    await _with_vent(hass, env)
+    await _zuheizen_an(hass, env)
+
+    await env.manager.async_set_vent("lounge", True, 30)
+    await hass.async_block_till_done()
+    assert len(env.klima_calls("off")) == 1          # AUS beim Lüften
+    env.klima("off")                                  # Fensterkontakt schaltet die Klima ab
+    await env.at(13)
+    assert env.manager.aux_state["lounge"]["active"] is False
+    assert env.manager.aux_state["lounge"]["vent_off"]
+    assert "lounge" not in env.manager._aux_blocked   # Lüften ist kein Eingriff von Hand
+
+    env.ist(21.8)                                     # inzwischen warm genug: kein Bedarf mehr
+    await env.manager.async_set_vent("lounge", False)
+    await hass.async_block_till_done()
+    env.klima("heat", temperature=22)                 # Gateway stellt den Zustand von vor dem Lüften her
+    await env.at(31)
+    assert len(env.klima_calls("off")) == 2          # Heizplan schaltet sie wieder aus
+    assert not env.manager.aux_state["lounge"].get("vent_off")
+
+
+async def test_vent_resume_adopted_when_demand(hass, clock):
+    env = await _setup(hass, clock)
+    await _with_vent(hass, env)
+    await _zuheizen_an(hass, env)
+    await env.manager.async_set_vent("lounge", True, 30)
+    await hass.async_block_till_done()
+    env.klima("off")
+    await env.at(13)
+    await env.manager.async_set_vent("lounge", False)  # immer noch kalt (20 °C, Soll 22)
+    await hass.async_block_till_done()
+    env.klima("heat", temperature=22)
+    await env.at(31)
+    assert len(env.klima_calls("off")) == 1          # nicht aus, Zuheizen übernimmt
+    st = env.manager.aux_state["lounge"]
+    assert st["active"] is True and not st.get("vent_off")
+    env.ist(21.6)                                     # später warm -> Zuheizen schaltet normal ab
+    await env.at(40)
+    assert len(env.klima_calls("off")) == 2
+
+
+async def test_vent_watch_expires(hass, clock):
+    env = await _setup(hass, clock)
+    await _with_vent(hass, env)
+    await _zuheizen_an(hass, env)
+    await env.manager.async_set_vent("lounge", True, 30)
+    await hass.async_block_till_done()
+    env.klima("off")
+    await env.at(13)
+    env.ist(21.8)
+    await env.manager.async_set_vent("lounge", False)
+    await hass.async_block_till_done()
+    await env.at(20)
+    await env.at(40)                                   # 15 min nach dem Lüften: Beobachtung endet
+    assert not env.manager.aux_state["lounge"].get("vent_off")
+    env.klima("heat", temperature=21)                  # jetzt von Hand eingeschaltet -> nicht anfassen
+    await env.at(41)
+    assert len(env.klima_calls("off")) == 1
